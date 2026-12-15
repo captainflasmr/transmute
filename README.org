@@ -10,7 +10,7 @@ Designed for Dired users, Transmute allows you to batch process images, videos, 
 * Features
 
 - *Images:* Convert, resize (crush/scale), upscale (GAN or Upscayl), rotate, brighten, auto-colour, crop, OCR (text extraction), convert to PDF, extract from PDF, montage creation, date-based organisation, WhatsApp filename fix, orientation reset, horizontal split, and Org capture gallery export.
-- *Document photos:* Prepare camera photos for docpipe/archive scans (auto-orient, deskew, trim, sRGB JPEG, resize), archive them with docpipe-friendly names, combine pages into a multi-page PDF, crop interactively, and launch a docpipe rescan.
+- *Document photos:* Prepare camera photos for docpipe/archive scans (auto-orient, deskew, trim, normalize contrast, sRGB JPEG, resize), archive them with docpipe-friendly names, combine pages into a multi-page PDF, and launch a docpipe rescan.
 - *Video:* Convert (H.264/AAC), shrink, rescale, rotate (R/L/CCW), reverse, speed up/slow down, trim (top/tail), cut, extract audio, remove/replace audio, background music injection (random library with fade-out), concatenate, double length, extract frames, from frames sequence, GIF conversion, and glitch/flip removal.
 - *Audio:* Convert to MP3, normalise volume, and trim silence.
 - *Documents:* Convert to PDF (LibreOffice headless; .docx, .doc, .odt, .rtf, .wpd).
@@ -74,30 +74,31 @@ Utilities:   m  L  S
 =Scan= (=s=) -- document-photo preparation for docpipe/archive scans:
 
 #+begin_example
- Scan: Prepare                     Check              Docpipe
-       p Prepare photo             i Info             s Run docpipe rescan
-       a Prepare + archive...      t OCR preview      L Tail docpipe log
+ Scan: Prepare                     Check
+       p Prepare photo             i Info
+       a Prepare + archive...      t OCR preview
        P Prepare + PDF...          O Open archive
-       c Crop in Emacs...
-       e Open in editor...
+
+       Docpipe: s Run docpipe rescan
 #+end_example
 
-=Prepare= auto-orients, deskews, trims uniform borders, adds a white
-margin, converts to sRGB JPEG and downscales to
-=transmute-scan-max-edge= (3000px by default).  The original is kept.
+=Prepare= auto-orients, deskews, trims uniform borders, normalizes
+contrast when =transmute-scan-auto-contrast= is non-nil (the default,
+which generally helps OCR), adds a white margin, converts to sRGB JPEG
+and downscales to =transmute-scan-max-edge= (3000px by default).  The
+original is kept.
 =Prepare + archive= writes a docpipe-friendly
 =YYYYMMDDHHMMSS--label.jpg= into a chosen folder under
 =transmute-scan-archive-directory= (default =~/nas/Documents=).
 =Prepare + PDF= combines selected pages into one multi-page PDF in
-selection order.  =Crop in Emacs= starts =image-crop= for the page
-edges, saves the cropped copy next to the original, and offers to run
-the prepare step on it immediately.  =Open in editor= launches
-=transmute-scan-editor-command= (GIMP by default) for perspective
-correction when the page was photographed at an angle.  =Run docpipe
+selection order.  Choosing a directory (or a path without a =.pdf=
+extension) resolves to =document.pdf= inside it, or appends/replaces
+the extension with =.pdf=.  =Run docpipe
 rescan= runs =docpipe run <archive>= (not =--no-scan=), so newly added
-files are inventoried.  Its output is also appended to
-=transmute-docpipe-log-file= (default =~/docpipe.log=); =L= follows that
-file live in =auto-revert-tail-mode=.  Docpipe is launched with
+files are inventoried.  Its output is appended to
+=transmute-docpipe-log-file= (default =~/docpipe.log=) and tailed live
+in a buffer using =auto-revert-tail-mode=; no shell output buffer is
+shown.  Docpipe is launched with
 =PYTHONUNBUFFERED=1=, so PDF inventory lines and =[n/m] ... left=
 transcription progress appear as they happen.
 
@@ -162,22 +163,18 @@ For a new document photographed with a phone or camera:
 
 1. Mark the photo(s) in Dired.  For a multi-page document, mark page 1
    first so PDF page order is correct.
-2. Run =C-c > s c= to crop the page interactively.  Drag around the
-   page edges and press =RET=.  Transmute saves a =*-crop.jpg= copy and
-   offers to prepare it immediately.  For a badly skewed page, use
-   GIMP's perspective tool first; =image-crop= is rectangular only.
-3. If you skipped the crop step, run =C-c > s p= to prepare a
-   =-doc.jpg= copy, or =C-c > s a= to prepare and write it directly to
-   the archive.
-4. For a multi-page document, mark the prepared pages in order and run
+2. Run =C-c > s p= to prepare a =-doc.jpg= copy, or =C-c > s a= to
+   prepare and write it directly to the archive.
+3. For a multi-page document, mark the prepared pages in order and run
    =C-c > s P= to create one multi-page PDF at 300 DPI.
-5. Run =C-c > s s= to launch =docpipe run <archive>= from Emacs.  This
+4. Run =C-c > s s= to launch =docpipe run <archive>= from Emacs.  This
    is the rescan form; do *not* use =--no-scan= when adding new files.
 
-The prepare step auto-orients, deskews, trims uniform borders, adds a
-small white margin, converts to sRGB JPEG, and downsizes the long edge
-to =transmute-scan-max-edge= (3000px by default).  The original camera
-file is never modified or trashed.
+The prepare step auto-orients, deskews, trims uniform borders,
+normalizes contrast (when =transmute-scan-auto-contrast= is non-nil),
+adds a small white margin, converts to sRGB JPEG, and downsizes the
+long edge to =transmute-scan-max-edge= (3000px by default).  The
+original camera file is never modified or trashed.
 
 ** Monitoring Progress
 - Check the top of your windows for the progress bar: =[Transmuting: 5/10 (50%)]=
