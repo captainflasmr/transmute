@@ -3,7 +3,7 @@
 ;; Author: James Dyer <james@dyerdwelling.family>
 ;; Keywords: media, image, video, automation
 ;; Package-Requires: ((emacs "27.1") (cl-lib "0.5") (transient "0.3.0"))
-;; Version: 0.7.3
+;; Version: 0.8.0
 
 ;;; Commentary:
 ;; This package provides Emacs Lisp implementations for media processing
@@ -399,6 +399,63 @@ values produce smaller files at the cost of visible artefacts.
   :type 'string
   :group 'transmute)
 
+(defcustom transmute-scan-archive-directory "~/nas/Documents"
+  "Default destination for prepared document photos.
+`transmute-scan-prepare-and-archive' and
+`transmute-scan-prepare-pdf' use this as their initial directory."
+  :type 'directory
+  :group 'transmute)
+
+(defcustom transmute-scan-max-edge 3000
+  "Maximum long edge, in pixels, for prepared document photos.
+Larger camera images are downscaled to this size; smaller images are
+left alone.  Docpipe itself caps the vision input at 1024px, but a
+larger source keeps the archived page readable when zoomed."
+  :type 'integer
+  :group 'transmute)
+
+(defcustom transmute-scan-quality "92"
+  "JPEG quality used by `transmute-scan-prepare'.
+Use a percentage string such as \"92\" or \"92%\"."
+  :type 'string
+  :group 'transmute)
+
+(defcustom transmute-scan-deskew-threshold "40%"
+  "Threshold passed to ImageMagick -deskew for document photos.
+A larger value allows the detector to find more extreme skew, at the
+risk of rotating images that are not actually skewed."
+  :type 'string
+  :group 'transmute)
+
+(defcustom transmute-scan-trim-fuzz "5%"
+  "Fuzz factor used when trimming uniform borders from document photos."
+  :type 'string
+  :group 'transmute)
+
+(defcustom transmute-scan-border 20
+  "White border, in pixels, added around a prepared document page.
+A small margin helps OCR and gives the vision model breathing room."
+  :type 'integer
+  :group 'transmute)
+
+(defcustom transmute-docpipe-command "docpipe"
+  "Docpipe executable used by `transmute-scan-run-docpipe'."
+  :type 'string
+  :group 'transmute)
+
+(defcustom transmute-docpipe-log-file "~/docpipe.log"
+  "Log file receiving output from `transmute-scan-run-docpipe'.
+`transmute-scan-tail-docpipe' follows this file."
+  :type 'file
+  :group 'transmute)
+
+(defcustom transmute-scan-editor-command "gimp"
+  "External image editor used by `transmute-scan-edit-external'.
+GIMP's perspective tool is useful when a photographed page needs more
+than the rectangular crop provided by `transmute-scan-crop'."
+  :type 'string
+  :group 'transmute)
+
 (defcustom transmute-duplicate-parallelism 4
   "Maximum number of image signature processes run at once.
 `transmute-picture-find-duplicates' decodes every selected image to
@@ -695,9 +752,11 @@ thumbnail would misrepresent the image.  Orientation is set to Normal."
   "Return a command string setting the user.do_backup.processed xattr on FILE.
 This tells `do_backup` that the file has already been processed
 and should not be rotated or re-processed on the next backup run.
-Returns nil when `setfattr` is not available."
+Returns nil when `setfattr` is not available.  Filesystems that do not
+support user xattrs (notably some NFS mounts) must not turn a successful
+conversion into a failed task, so the setfattr step is best-effort."
   (when (executable-find "setfattr")
-    (format "setfattr -n user.do_backup.processed -v 1 %s"
+    (format "setfattr -n user.do_backup.processed -v 1 %s 2>/dev/null || true"
             (shell-quote-argument (expand-file-name file)))))
 
 ;;; Batch Macros
@@ -1209,6 +1268,224 @@ Otherwise ask for file."
         (if (string-suffix-p ".svg" file t)
             (transmute-convert-image-copy file dst "-density" "300" "-auto-orient" "-strip")
           (transmute-convert-image file dst "-auto-orient" "-strip"))))))
+
+;;; Document photo preparation for docpipe / archive scans
+
+(defun transmute-scan--timestamp (file)
+  "Return a YYYYMMDDHHMMSS timestamp for FILE.
+Prefers the EXIF capture date; falls back to the file modification time."
+  (let* ((date-info (ignore-errors (transmute-get-date file)))
+         (raw (and date-info (cadr date-info)))
+         (stamp (and raw
+                     (string-match-p "\\`[0-9]\\{4\\}:[0-9]\\{2\\}:[0-9]\\{2\\}" raw)
+                     (transmute-format-date raw))))
+    (or stamp
+        (format-time-string
+         "%Y%m%d%H%M%S"
+         (file-attribute-modification-time (file-attributes file))))))
+
+(defun transmute-scan--label (file)
+  "Return a safe label for FILE, dropping a leading camera timestamp."
+  (let* ((base (file-name-sans-extension (file-name-nondirectory file)))
+         (stripped (replace-regexp-in-string
+                    "\\`20[0-9]\\{6\\}[-_ ]?[0-9]*[-_ ]*" "" base))
+         (label (transmute--normalise-string stripped)))
+    (if (string-empty-p label) "document" label)))
+
+(defun transmute-scan--archive-name (file)
+  "Return a docpipe-friendly archive filename for FILE."
+  (format "%s--%s.jpg"
+          (transmute-scan--timestamp file)
+          (transmute-scan--label file)))
+
+(defun transmute-scan--magick-args ()
+  "Return the ImageMagick arguments used to prepare a document photo."
+  (list "-auto-orient"
+        "-colorspace" "sRGB"
+        "-background" "white"
+        "-deskew" transmute-scan-deskew-threshold
+        "+repage"
+        "-fuzz" transmute-scan-trim-fuzz
+        "-trim" "+repage"
+        "-bordercolor" "white"
+        "-border" (number-to-string transmute-scan-border)
+        "-resize" (format "%dx%d>" transmute-scan-max-edge transmute-scan-max-edge)
+        "-quality" transmute-scan-quality
+        "-sampling-factor" "4:4:4"))
+
+(defun transmute-scan--prepare-copy (src dst)
+  "Prepare document photo SRC and write the result to DST."
+  (apply #'transmute-convert-image-copy src dst (transmute-scan--magick-args)))
+
+;;;###autoload
+(defun transmute-scan-prepare ()
+  "Prepare selected camera photos as document-friendly JPEG copies.
+Applies EXIF orientation, deskew, a gentle border trim, a white margin,
+sRGB conversion, downscaling to `transmute-scan-max-edge', and JPEG
+quality `transmute-scan-quality'.  The original file is kept; the
+prepared copy is written next to it with a -doc suffix."
+  (interactive)
+  (when-let ((targets (transmute-get-filtered-targets 'image)))
+    (transmute-do-batch targets
+      (let* ((parsed (transmute--parse-filename file))
+             (dir (cdr (assoc 'directory parsed)))
+             (base (cdr (assoc 'no-ext parsed)))
+             (dst (transmute--unique-name dir (concat base "-doc.jpg"))))
+        (transmute--log "[SCAN] %s -> %s" file dst)
+        (transmute-scan--prepare-copy file dst)))))
+
+;;;###autoload
+(defun transmute-scan-prepare-and-archive (directory)
+  "Prepare selected camera photos and copy them into DIRECTORY.
+Uses `transmute-scan-archive-directory' as the initial choice and
+creates docpipe-friendly names such as
+`20261214123613--document.jpg'.  The original photo is left untouched."
+  (interactive
+   (list (read-directory-name "Archive folder: "
+                              (expand-file-name transmute-scan-archive-directory))))
+  (make-directory directory t)
+  (when-let ((targets (transmute-get-filtered-targets 'image)))
+    (transmute-do-batch targets
+      (let ((dst (transmute--unique-name directory (transmute-scan--archive-name file))))
+        (transmute--log "[SCAN] %s -> %s" file dst)
+        (transmute-scan--prepare-copy file dst)))))
+
+;;;###autoload
+(defun transmute-scan-prepare-pdf (output)
+  "Prepare selected camera photos and combine them into one PDF.
+Pages are processed in selection order, so mark page 1 before page 2.
+OUTPUT is the PDF path; it defaults to the archive directory."
+  (interactive
+   (let* ((dir (expand-file-name transmute-scan-archive-directory))
+          (name (read-file-name "Output PDF: " dir "document.pdf")))
+     (list name)))
+  (when-let ((targets (transmute-get-filtered-targets 'image)))
+    (let* ((dir (file-name-directory (expand-file-name output)))
+           (base (file-name-nondirectory output))
+           (output (progn (make-directory dir t)
+                          (transmute--unique-name dir base)))
+           (tmpdir (make-temp-file "transmute-scan-" t))
+           (prepared nil)
+           (commands nil)
+           (index 0)
+           (args (transmute-scan--magick-args))
+           (started nil))
+      (unwind-protect
+          (progn
+            (dolist (file targets)
+              (setq index (1+ index))
+              (let ((part (expand-file-name (format "%03d.jpg" index) tmpdir)))
+                (push part prepared)
+                (push (format "magick %s %s %s"
+                              (shell-quote-argument (expand-file-name file))
+                              (mapconcat #'shell-quote-argument args " ")
+                              (shell-quote-argument part))
+                      commands)))
+            (let* ((pdf-command
+                    (format "magick %s -units PixelsPerInch -density 300 %s"
+                            (mapconcat #'shell-quote-argument
+                                       (nreverse prepared) " ")
+                            (shell-quote-argument (expand-file-name output))))
+                   (full-command
+                    (mapconcat #'identity
+                               (append (nreverse commands) (list pdf-command))
+                               " && ")))
+              (setq started t)
+              (transmute--log "[SCAN] %d pages -> %s" (length targets) output)
+              (transmute--run-command-async
+               "Prepare PDF" full-command
+               (lambda (_proc _code)
+                 (delete-directory tmpdir t)))))
+        (unless started
+          (delete-directory tmpdir t))))))
+
+;;;###autoload
+(defun transmute-scan-crop ()
+  "Open the selected image and start interactive cropping.
+After `image-crop' finishes, use `image-save' to write the cropped
+copy to a new file, then run `transmute-scan-prepare' on that copy.
+This is the place to crop out carpets, desks, and page edges before
+the automatic deskew/trim step."
+  (interactive)
+  (require 'image-crop nil t)
+  (require 'image-mode nil t)
+  (unless (display-graphic-p)
+    (user-error "Interactive cropping needs a graphical Emacs frame"))
+  (unless (fboundp 'image-crop)
+    (user-error "This Emacs has no image-crop support"))
+  (when-let ((targets (transmute-get-filtered-targets 'image)))
+    (let* ((src (expand-file-name (car targets)))
+           (parsed (transmute--parse-filename src))
+           (dir (cdr (assoc 'directory parsed)))
+           (base (cdr (assoc 'no-ext parsed)))
+           (dst (transmute--unique-name dir (concat base "-crop.jpg"))))
+      (find-file src)
+      (image-mode)
+      (call-interactively #'image-crop)
+      (when (y-or-n-p (format "Save cropped copy as %s? " dst))
+        (cl-letf (((symbol-function 'read-file-name)
+                   (lambda (&rest _) dst)))
+          (image-save))
+        (message "Saved cropped copy: %s" dst)
+        (when (y-or-n-p "Prepare this cropped copy now? ")
+          (transmute-scan--prepare-copy
+           dst
+           (transmute--unique-name dir (concat base "-crop-doc.jpg"))))))))
+
+;;;###autoload
+(defun transmute-scan-edit-external ()
+  "Open selected images in `transmute-scan-editor-command'.
+Use this for perspective correction when the page is not merely
+rotated but photographed at an angle."
+  (interactive)
+  (unless (executable-find transmute-scan-editor-command)
+    (user-error "Cannot find %s on exec-path" transmute-scan-editor-command))
+  (when-let ((targets (transmute-get-filtered-targets 'image)))
+    (async-shell-command
+     (format "%s %s"
+             (shell-quote-argument transmute-scan-editor-command)
+             (mapconcat #'shell-quote-argument
+                        (mapcar #'expand-file-name targets) " "))
+     "*scan-editor*")))
+
+;;;###autoload
+(defun transmute-scan-open-archive ()
+  "Open `transmute-scan-archive-directory' in Dired."
+  (interactive)
+  (let ((dir (expand-file-name transmute-scan-archive-directory)))
+    (make-directory dir t)
+    (dired dir)))
+
+;;;###autoload
+(defun transmute-scan-run-docpipe ()
+  "Run a docpipe rescan on `transmute-scan-archive-directory'.
+This is the non---no-scan form, so newly added files are inventoried.
+Output is shown in *docpipe* and appended to
+`transmute-docpipe-log-file', which `transmute-scan-tail-docpipe'
+can follow live."
+  (interactive)
+  (unless (executable-find transmute-docpipe-command)
+    (user-error "Cannot find %s on exec-path" transmute-docpipe-command))
+  (let ((archive (expand-file-name transmute-scan-archive-directory))
+        (log (expand-file-name transmute-docpipe-log-file)))
+    (async-shell-command
+     (format "PYTHONUNBUFFERED=1 %s run %s 2>&1 | tee -a %s"
+             (shell-quote-argument transmute-docpipe-command)
+             (shell-quote-argument archive)
+             (shell-quote-argument log))
+     "*docpipe*")))
+
+;;;###autoload
+(defun transmute-scan-tail-docpipe ()
+  "Follow the docpipe log file in `auto-revert-tail-mode'."
+  (interactive)
+  (require 'autorevert nil t)
+  (let ((file (expand-file-name transmute-docpipe-log-file)))
+    (unless (file-exists-p file)
+      (user-error "No docpipe log yet: %s" file))
+    (find-file-other-window file)
+    (auto-revert-tail-mode 1)
+    (end-of-buffer)))
 
 ;;;###autoload
 (defun transmute-picture-crush ()
@@ -2947,7 +3224,14 @@ Renames file to YYYYMMDD120000--IMG-YYYYMMDD-WA... pattern and sets EXIF dates."
 (defun transmute-completing-read-menu ()
   "Execute media command using completing-read."
   (interactive)
-  (let* ((commands '(("Picture Convert" . transmute-picture-convert)
+  (let* ((commands '(("Scan Prepare Photo" . transmute-scan-prepare)
+                     ("Scan Prepare + Archive" . transmute-scan-prepare-and-archive)
+                     ("Scan Prepare + PDF" . transmute-scan-prepare-pdf)
+                     ("Scan Crop in Emacs" . transmute-scan-crop)
+                     ("Scan Open in Editor" . transmute-scan-edit-external)
+                     ("Scan Run Docpipe" . transmute-scan-run-docpipe)
+                     ("Scan Tail Docpipe Log" . transmute-scan-tail-docpipe)
+                     ("Picture Convert" . transmute-picture-convert)
                      ("Picture Crush (640px)" . transmute-picture-crush)
                      ("Picture Scale (1920px)" . transmute-picture-scale)
                      ("Picture Resize (Exact)" . transmute-picture-resize)
@@ -3057,6 +3341,22 @@ Renames file to YYYYMMDD120000--IMG-YYYYMMDD-WA... pattern and sets EXIF dates."
     ("e" "Email" transmute-picture-email)
     ("g" "To Capture" transmute-picture-to-capture)]])
 
+(transient-define-prefix transmute-scan-menu ()
+  ["Scan"
+   ["Prepare"
+    ("p" "Prepare photo" transmute-scan-prepare)
+    ("a" "Prepare + archive…" transmute-scan-prepare-and-archive)
+    ("P" "Prepare + PDF…" transmute-scan-prepare-pdf)
+    ("c" "Crop in Emacs…" transmute-scan-crop)
+    ("e" "Open in editor…" transmute-scan-edit-external)]
+   ["Check"
+    ("i" "Info" transmute-picture-info)
+    ("t" "OCR preview" transmute-picture-get-text)
+    ("O" "Open archive" transmute-scan-open-archive)]
+   ["Docpipe"
+    ("s" "Run docpipe rescan" transmute-scan-run-docpipe)
+    ("L" "Tail docpipe log" transmute-scan-tail-docpipe)]])
+
 (transient-define-prefix transmute-video-menu ()
   ["Video"
    ["Convert"
@@ -3125,6 +3425,7 @@ Renames file to YYYYMMDD120000--IMG-YYYYMMDD-WA... pattern and sets EXIF dates."
   "Main menu for media management utilities."
   [["Transmute"
     ("i" "Image Commands" transmute-image-menu)
+    ("s" "Scan Commands" transmute-scan-menu)
     ("v" "Video Commands" transmute-video-menu)
     ("a" "Audio Commands" transmute-audio-menu)
     ("t" "Tag Commands" transmute-tag-menu)

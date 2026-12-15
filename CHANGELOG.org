@@ -11,6 +11,25 @@ project's main git repository.
 
 * Versions
 
+** <<2026-12-14 Mon>> *0.8.0*
+
+Document scan preparation -- a new Scan submenu (=s=) for camera photos
+that are going into the docpipe archive.
+
+*** Features
+
+- *Scan menu* -- Added `transmute-scan-menu` with prepare, prepare + archive, prepare + PDF, interactive crop, OCR preview, open archive, and run-docpipe commands.
+- *Prepare photo* -- `transmute-scan-prepare` auto-orients, deskews, trims uniform borders, adds a white margin, converts to sRGB JPEG, downsizes to `transmute-scan-max-edge` (3000px), and writes a `-doc.jpg` copy without touching the original.
+- *Prepare + archive* -- `transmute-scan-prepare-and-archive` writes a docpipe-friendly `YYYYMMDDHHMMSS--label.jpg` into a chosen folder under `transmute-scan-archive-directory` (default =~/nas/Documents=).
+- *Prepare + PDF* -- `transmute-scan-prepare-pdf` prepares selected pages in order and combines them into a multi-page PDF at 300 DPI, so docpipe keeps the pages grouped.
+- *Crop in Emacs* -- `transmute-scan-crop` starts `image-crop`, saves the cropped copy next to the original, and offers to run the prepare step on it.
+- *External editor* -- `transmute-scan-edit-external` opens the selected images in `transmute-scan-editor-command` (GIMP by default) for perspective correction.
+- *Run docpipe* -- `transmute-scan-run-docpipe` runs `docpipe run <archive>` (rescan, not `--no-scan`) from Emacs with `PYTHONUNBUFFERED=1`, teeing output to `transmute-docpipe-log-file`; `transmute-scan-tail-docpipe` follows that file in `auto-revert-tail-mode` for live progress.
+
+*** Bugfixes
+
+- *NFS xattrs* -- `transmute--processed-xattr-cmd` now treats `setfattr` as best-effort. NFS mounts that reject `user.*` xattrs no longer turn an otherwise successful prepare/convert into a FAILED task; the prepared file is kept and the xattr step is skipped with `|| true`.
+
 ** <<2026-10-10 Sat>> *0.7.3*
 
 Upscayl upscaling -- New command that drives the Upscayl CLI, a native Elisp port of the =upscale_art.sh= pipeline, plus a clear error when the GAN binary is missing.
