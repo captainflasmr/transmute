@@ -9,7 +9,7 @@ Designed for Dired users, Transmute allows you to batch process images, videos, 
 
 * Features
 
-- *Images:* Convert, resize (crush/scale), upscale (GAN or Upscayl), rotate, brighten, auto-colour, crop, OCR (text extraction), convert to PDF, extract from PDF, montage creation, date-based organisation, WhatsApp filename fix, orientation reset, horizontal split, and Org capture gallery export.
+- *Images:* Convert, resize (crush/scale), upscale (GAN or Upscayl), rotate, brighten, auto-colour, crop, OCR (text extraction via tesseract or a local qwen2.5vl vision LLM), convert to PDF, extract from PDF, montage creation, date-based organisation, WhatsApp filename fix, orientation reset, horizontal split, and Org capture gallery export.
 - *Document photos:* Prepare camera photos for docpipe/archive scans (auto-orient, deskew, trim, normalize contrast, sRGB JPEG, resize), archive them with docpipe-friendly names, combine pages into a multi-page PDF, and launch a docpipe rescan.
 - *Video:* Convert (H.264/AAC), shrink, rescale, rotate (R/L/CCW), reverse, speed up/slow down, trim (top/tail), cut, extract audio, remove/replace audio, background music injection (random library with fade-out), concatenate, double length, extract frames, from frames sequence, GIF conversion, and glitch/flip removal.
 - *Audio:* Convert to MP3, normalise volume, and trim silence.
@@ -30,6 +30,8 @@ Transmute relies on the following tools being installed in your system path:
 - =ffmpeg= / =ffprobe= (Video and audio processing)
 - =sox= (Audio normalisation)
 - =tesseract= (OCR/Text extraction)
+- =curl= (Talks to the Ollama HTTP API for LLM OCR)
+- =ollama= with a =qwen2.5vl= model, e.g. =qwen2.5vl:3b= (Optional: local server for LLM OCR; =ollama pull qwen2.5vl:3b=)
 - =pdftoppm= (from =poppler-utils=, for PDF image extraction)
 - =realesrgan-ncnn-vulkan= (Optional: for AI upscaling)
 - =upscayl-bin= (Optional: the Upscayl CLI, bundled with the Upscayl AppImage or the Arch =upscayl-bin= package, for AI upscaling; auto-detected at =/opt/upscayl/resources/bin/upscayl-bin= or =/usr/share/upscayl/bin/upscayl-bin=)
@@ -77,7 +79,8 @@ Utilities:   m  L  S
  Scan: Prepare                     Check
        p Prepare photo             i Info
        a Prepare + archive...      t OCR preview
-       P Prepare + PDF...          O Open archive
+       P Prepare + PDF...          T OCR preview (LLM)
+                                   O Open archive
 
        Docpipe: s Run docpipe rescan
 #+end_example
@@ -112,6 +115,7 @@ transcription progress appear as they happen.
        m Montage      X Set Xattr       y Upscale (Upscayl)            U Update to CD
        p To PDF                         r Rotate Right
        t Get Text (OCR)                 l Rotate Left
+       T Get Text (LLM OCR)
 #+end_example
 
 =Video= (=v=) -- 6 columns, 5 rows:
@@ -180,6 +184,41 @@ original camera file is never modified or trashed.
 - Check the top of your windows for the progress bar: =[Transmuting: 5/10 (50%)]=
 - View the full command output and history in the =*transmute-log*= buffer (press =L= in the menu).
 - To cancel all active tasks, press =S= in the menu.
+
+** LLM OCR
+
+=transmute-picture-get-text-llm= (Image menu =i T=, Scan menu =s T=,
+and a completing-read menu entry) transcribes images with a local
+vision model served by Ollama instead of tesseract.  Each image is
+copied through =magick= with EXIF rotation baked in, transparency
+flattened onto white, an sRGB JPEG at quality 90, and the long edge
+capped at =transmute-ocr-llm-vision-edge= (1024px by default).  The cap
+is the main runtime lever because qwen2.5vl encodes an image to a
+roughly fixed number of vision tokens, so downscaling larger images
+saves prompt-evaluation time while keeping small print readable.
+Smaller images are sent unchanged.  The copy is base64-encoded into an
+Ollama =/api/generate= request with the docpipe transcription prompt
+(temperature 0, =num_ctx= 8192, =num_predict= 2600) and the cleaned
+transcript is written to a =.txt= sidecar next to the image, exactly
+like the tesseract command.  Cleaning strips leaked markdown code
+fences, LaTeX =$\text{...}$= wrappers, empty table rules, and
+pervasive pseudo-table pipes while leaving real tables intact.  A
+transcript beginning with =NO_TEXT= produces an empty =.txt= sidecar
+and a =NO_TEXT= log line.
+
+Files are processed one at a time, not in parallel, because vision
+inference is heavy and Ollama queues requests internally; the model is
+kept loaded between files with =keep_alive= =30m=.  The eight options
+are =transmute-ocr-llm-url= (default =http://localhost:11434=),
+=transmute-ocr-llm-model= (=qwen2.5vl:3b=),
+=transmute-ocr-llm-prompt=, =transmute-ocr-llm-vision-edge= (1024),
+=transmute-ocr-llm-num-ctx= (8192), =transmute-ocr-llm-num-predict=
+(2600), =transmute-ocr-llm-keep-alive= (=30m=) and
+=transmute-ocr-llm-timeout= (1800 seconds).  Before starting, the
+command signals a user error when =curl= is missing, Ollama is
+unreachable at the configured URL, the model is not in Ollama's model
+list (remedy: =ollama pull qwen2.5vl:3b=), or the configured model
+name is a hosted =:cloud= model; LLM OCR is local-only.
 
 * License
 

@@ -11,6 +11,18 @@ project's main git repository.
 
 * Versions
 
+** <<2027-01-01 Fri>> *0.9.0*
+
+LLM OCR -- images can now be transcribed by a local vision model
+(Ollama, qwen2.5vl) instead of tesseract.
+
+*** Features
+
+- *LLM OCR* -- Added `transmute-picture-get-text-llm` (Image menu =T=, Scan menu =T=, plus a completing-read entry), an Elisp port of the docpipe transcription call. Each image is auto-oriented, alpha-flattened and capped by `magick` at `transmute-ocr-llm-vision-edge` (1024px, the biggest runtime lever since qwen2.5vl encodes images to a roughly fixed number of vision tokens), base64-encoded into Ollama's =/api/generate= payload with the docpipe transcription prompt (verbatim transcription, [illegible] markers, NO_TEXT sentinel), and the returned transcript is cleaned (markdown fences, LaTeX wrappers, pseudo-table pipes) and written to a =.txt= sidecar next to the image, exactly like the tesseract command. Text-free images produce an empty sidecar and a NO_TEXT log line.
+- *Sequential inference* -- Files run one at a time through `transmute-do-batch-async` because vision inference is heavy and Ollama queues internally; the model is kept loaded between files (`keep_alive` 30m).
+- *Options* -- New options `transmute-ocr-llm-url` (default =http://localhost:11434=), `transmute-ocr-llm-model` (=qwen2.5vl:3b=, matching docpipe), `transmute-ocr-llm-prompt`, `transmute-ocr-llm-vision-edge` (1024), `transmute-ocr-llm-num-ctx` (8192), `transmute-ocr-llm-num-predict` (2600), `transmute-ocr-llm-keep-alive` (=30m=) and `transmute-ocr-llm-timeout` (1800s).
+- *Pre-flight checks* -- The command signals clear user errors before starting when =curl= is missing, Ollama is not reachable, the model is not pulled (suggesting =ollama pull=), or the model name is a hosted =:cloud= tag, mirroring docpipe's local-only guard.
+
 ** <<2026-12-14 Mon>> *0.8.0*
 
 Document scan preparation -- a new Scan submenu (=s=) for camera photos

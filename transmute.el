@@ -3,14 +3,15 @@
 ;; Author: James Dyer <james@dyerdwelling.family>
 ;; Keywords: media, image, video, automation
 ;; Package-Requires: ((emacs "27.1") (cl-lib "0.5") (transient "0.3.0"))
-;; Version: 0.8.0
+;; Version: 0.9.0
 
 ;;; Commentary:
 ;; This package provides Emacs Lisp implementations for media processing
 ;; (Images, Video, Audio). It relies on external tools: exiftool,
 ;; imagemagick (magick), ffmpeg, sox, tesseract, and optionally
 ;; realesrgan-ncnn-vulkan or the Upscayl CLI (upscayl-bin) for AI
-;; upscaling.
+;; upscaling.  LLM OCR additionally talks to a local Ollama server
+;; (default model qwen2.5vl:3b) using curl.
 
 ;;; Code:
 
@@ -454,6 +455,76 @@ A small margin helps OCR and gives the vision model breathing room."
   "Log file receiving output from `transmute-scan-run-docpipe'.
 `transmute-scan-run-docpipe' opens and follows this file live."
   :type 'file
+  :group 'transmute)
+
+(defcustom transmute-ocr-llm-url "http://localhost:11434"
+  "Base URL of the Ollama server for LLM OCR.
+Should have no trailing slash (one is stripped anyway).  `/api/generate'
+and `/api/tags' are appended to it."
+  :type 'string
+  :group 'transmute)
+
+(defcustom transmute-ocr-llm-model "qwen2.5vl:3b"
+  "Ollama vision model for LLM OCR.
+The default `qwen2.5vl:3b' matches the docpipe archive pipeline;
+`qwen2.5vl:7b' trades speed for accuracy on hard scans."
+  :type 'string
+  :group 'transmute)
+
+(defcustom transmute-ocr-llm-prompt
+  "You are a transcription engine for a personal document archive.
+
+Transcribe every word of text visible in the image, in reading order.
+
+Rules:
+- Output ONLY text that is present in the image. Never add, complete or infer text.
+- Preserve structure: markdown headings, bullet lists, and tables where the layout
+  calls for it. Keep line/paragraph breaks meaningful.
+- Reproduce spelling, capitalisation and punctuation exactly, including typos.
+- Write [illegible] for any word you cannot read. Never guess.
+- Do NOT translate, summarise, explain or comment.
+- Do NOT transcribe device or app chrome: status bar, clock, battery, wifi,
+  back/like/share buttons, \"View all N comments\", cookie banners, shopping-site
+  navigation. Transcribe UI only if the screenshot IS the subject.
+- If the image contains no meaningful text, output exactly: NO_TEXT
+
+Output plain markdown only."
+  "Prompt sent with each image to the vision model.
+The default is the docpipe transcription prompt: strict verbatim
+transcription with markdown structure, [illegible] markers, and a
+NO_TEXT sentinel for text-free images."
+  :type 'string
+  :group 'transmute)
+
+(defcustom transmute-ocr-llm-vision-edge 1024
+  "Long-edge pixel cap for the copy sent to the vision model.
+qwen2.5vl spends roughly a fixed number of vision tokens per image,
+so this cap is the single biggest lever on runtime.  1024 keeps small
+print readable.  Larger images are downscaled by magick; smaller ones
+are sent unchanged (mirrors docpipe's `_vision_copy')."
+  :type 'integer
+  :group 'transmute)
+
+(defcustom transmute-ocr-llm-num-ctx 8192
+  "Context window requested from Ollama for LLM OCR."
+  :type 'integer
+  :group 'transmute)
+
+(defcustom transmute-ocr-llm-num-predict 2600
+  "Maximum number of tokens the vision model may generate for one image."
+  :type 'integer
+  :group 'transmute)
+
+(defcustom transmute-ocr-llm-keep-alive "30m"
+  "Ollama keep_alive so the model stays loaded between files in a batch."
+  :type 'string
+  :group 'transmute)
+
+(defcustom transmute-ocr-llm-timeout 1800
+  "Seconds curl waits for one OCR answer.
+Vision transcription on CPU can take minutes, hence the 30-minute
+default matching docpipe."
+  :type 'integer
   :group 'transmute)
 
 (defcustom transmute-duplicate-parallelism 4
@@ -1715,6 +1786,224 @@ Runs asynchronously so Emacs stays responsive during OCR."
                           (shell-quote-argument (expand-file-name file))
                           (shell-quote-argument out-base))))
         (transmute--run-command-async (file-name-nondirectory file) cmd)))))
+
+;; LLM OCR (Ollama / qwen2.5vl)
+
+(defun transmute--clean-transcript (text)
+  "Clean TEXT returned by the vision model before writing it as a sidecar.
+Small vision models leak markdown code fences, LaTeX wrappers and
+empty table rules, so those lines/wrappers are removed.  When more
+than 60% of the non-empty lines start with a pipe, the model has
+wrapped ordinary prose as a pseudo-table; in that case pipes are
+stripped from every line.  Only pervasive pipes are stripped so
+genuine markdown tables survive untouched.  Finally runs of three or
+more newlines are collapsed to two and the result is trimmed."
+  (let* ((text (replace-regexp-in-string "\\$\\\\text{\\([^}]*\\)}\\$" "\\1" text))
+         (lines (split-string text "\n"))
+         ;; docpipe's re.sub turns fence lines into blank lines (the line
+         ;; break survives), so paragraph breaks around fences are kept;
+         ;; only table rules are removed outright.
+         (lines (mapcar (lambda (line)
+                          (if (string-match-p
+                               "^[[:space:]]*```[a-zA-Z]*[[:space:]]*$" line)
+                              "" line))
+                        lines))
+         (lines (cl-remove-if
+                 (lambda (line)
+                   (and (string-match-p
+                         "^[[:space:]]*|?[[:space:]:|-]*|[[:space:]:|-]*$"
+                         line)
+                        (string-match-p "-" line)))
+                 lines))
+         (filled (cl-remove-if
+                  (lambda (line) (string-empty-p (string-trim line)))
+                  lines))
+         (lines (if (and filled
+                         (> (/ (float
+                                (cl-count-if
+                                 (lambda (line)
+                                   (string-prefix-p "|" (string-trim line)))
+                                 filled))
+                               (length filled))
+                            0.6))
+                    (mapcar
+                     (lambda (line)
+                       (replace-regexp-in-string
+                        "^[[:space:]]*|[[:space:]]?"
+                        ""
+                        (replace-regexp-in-string
+                         "[[:space:]]*|[[:space:]]*$" "" line)))
+                     lines)
+                  lines)))
+    (string-trim
+     (replace-regexp-in-string
+      "\n\\{3,\\}" "\n\n"
+      (mapconcat #'identity lines "\n")))))
+
+(defun transmute--ocr-vision-copy-cmd (file dest)
+  "Return the magick command producing a VLM-ready JPEG copy at DEST from FILE.
+The copy is auto-oriented, transparency is flattened onto white, the
+colorspace is converted to sRGB, and the long edge is capped at
+`transmute-ocr-llm-vision-edge' without enlarging smaller images.
+SVG sources are rasterised at 300dpi first."
+  (format "magick %s%s -auto-orient -background white -alpha remove -colorspace sRGB -resize '%dx%d>' -quality 90 %s"
+          (shell-quote-argument (expand-file-name file))
+          (if (string-suffix-p ".svg" file t) " -density 300" "")
+          transmute-ocr-llm-vision-edge transmute-ocr-llm-vision-edge
+          (shell-quote-argument dest)))
+
+(defun transmute--ocr-llm-payload (jpg)
+  "Return the Ollama /api/generate JSON payload for OCRing JPG.
+The image bytes are base64-encoded directly into the `images' array,
+mirroring docpipe's wire format (no data URI, no mime type)."
+  (let ((b64 (base64-encode-string
+              (with-temp-buffer
+                (insert-file-contents-literally jpg)
+                (buffer-string)))))
+    (json-encode `((model . ,transmute-ocr-llm-model)
+                   (prompt . ,transmute-ocr-llm-prompt)
+                   (stream . :json-false)
+                   (keep_alive . ,transmute-ocr-llm-keep-alive)
+                   (images . ,(list b64))
+                   (options . ((temperature . 0)
+                               (num_ctx . ,transmute-ocr-llm-num-ctx)
+                               (num_predict . ,transmute-ocr-llm-num-predict)))))))
+
+(defun transmute--ocr-llm-check ()
+  "Pre-flight checks for LLM OCR; signal a `user-error' on problems.
+Verifies curl is available, the configured model is not a hosted
+\"cloud\" model, the Ollama server is reachable, and (best effort) the
+model is present in its model list."
+  (unless (executable-find "curl")
+    (user-error "curl not found on exec-path; it is required for LLM OCR"))
+  (when (string-match-p "cloud" (downcase transmute-ocr-llm-model))
+    (user-error "Refusing to use '%s': hosted model. LLM OCR is local-only; use a pulled model such as qwen2.5vl:3b"
+                transmute-ocr-llm-model))
+  (let* ((url (string-trim-right transmute-ocr-llm-url "/+"))
+         (code (call-process "curl" nil nil nil "-s" "-m" "3"
+                             "-o" null-device url)))
+    (unless (zerop code)
+      (user-error "Ollama is not reachable at %s (curl exit %d). Is the server running?"
+                  url code))
+    (when-let* ((response
+                 (ignore-errors
+                   (with-temp-buffer
+                     (let ((exit (call-process "curl" nil t nil "-s" "-m" "5"
+                                               (concat url "/api/tags"))))
+                       (when (zerop exit)
+                         (goto-char (point-min))
+                         (json-read)))))))
+      (let ((models (mapcar (lambda (model)
+                              (cdr (assoc 'name model)))
+                            (cdr (assoc 'models response)))))
+        (unless (cl-some
+                 (lambda (name)
+                   (and (stringp name)
+                        (or (string= name transmute-ocr-llm-model)
+                            (string= name
+                                     (concat transmute-ocr-llm-model ":latest"))
+                            (string-prefix-p
+                             (concat transmute-ocr-llm-model ":") name))))
+                 models)
+          (user-error "Model %s is not in Ollama's model list. Pull it first: ollama pull %s"
+                      transmute-ocr-llm-model transmute-ocr-llm-model))))))
+
+(defun transmute--ocr-llm-file (file done)
+  "Run one image FILE through the vision LLM and write its .txt sidecar.
+Makes a magick vision copy, sends it to Ollama's /api/generate
+endpoint, cleans the returned transcript and writes it next to FILE.
+DONE is always called, on success and on every failure path."
+  (let* ((name (file-name-nondirectory file))
+         (parsed (transmute--parse-filename file))
+         (out-file (concat (cdr (assoc 'directory parsed))
+                           (cdr (assoc 'no-ext parsed)) ".txt"))
+         (tmp-dir (make-temp-file "transmute-ocr-llm-" t))
+         (jpg (expand-file-name "vision.jpg" tmp-dir))
+         (payload-file (expand-file-name "payload.json" tmp-dir))
+         (response-file (expand-file-name "response.json" tmp-dir))
+         (url (string-trim-right transmute-ocr-llm-url "/+")))
+    (transmute--run-async
+     (transmute--ocr-vision-copy-cmd file jpg)
+     (lambda (code)
+       (if (not (zerop code))
+           (progn
+             (transmute--log "[FAILED] LLM OCR vision copy for %s (exit %d)"
+                             name code)
+             (transmute--delete-temp tmp-dir)
+             (funcall done))
+         (condition-case err
+             (let ((payload (transmute--ocr-llm-payload jpg)))
+               (let ((coding-system-for-write 'utf-8))
+                 (write-region payload nil payload-file))
+               (transmute--run-async
+                (format "curl -sS -m %d -H 'Content-Type: application/json' --data @%s -o %s %s"
+                        transmute-ocr-llm-timeout
+                        (shell-quote-argument payload-file)
+                        (shell-quote-argument response-file)
+                        (shell-quote-argument (concat url "/api/generate")))
+                (lambda (code)
+                  (condition-case err2
+                      (cond
+                       ((not (zerop code))
+                        (transmute--log "[FAILED] LLM OCR %s (curl exit %d)"
+                                        name code))
+                       (t
+                        (let ((data
+                               (condition-case nil
+                                   (with-temp-buffer
+                                     (insert-file-contents response-file)
+                                     (goto-char (point-min))
+                                     (json-read))
+                                 (error nil))))
+                          (cond
+                           ((null data)
+                            (transmute--log
+                             "[FAILED] LLM OCR %s: unreadable response" name))
+                           ((and (listp data) (assoc 'error data))
+                            (transmute--log "[FAILED] LLM OCR %s: %s"
+                                            name (cdr (assoc 'error data))))
+                           (t
+                            (let* ((raw (or (cdr (assoc 'response data)) ""))
+                                   (cleaned (transmute--clean-transcript raw))
+                                   (transcript
+                                    (if (string-prefix-p "NO_TEXT" (upcase cleaned))
+                                        (progn
+                                          (transmute--log
+                                           "[OCR-LLM] %s: no text (NO_TEXT)" name)
+                                          "")
+                                      (transmute--log "[OCR-LLM] %s: %d chars"
+                                                      name (length cleaned))
+                                      cleaned)))
+                              (let ((coding-system-for-write 'utf-8))
+                                (write-region transcript nil out-file))))))))
+                    (error
+                     (transmute--log "[FAILED] LLM OCR %s: %s"
+                                     name (error-message-string err2))))
+                  (transmute--delete-temp tmp-dir)
+                  (funcall done))))
+           (error
+            (transmute--log "[FAILED] LLM OCR %s: %s"
+                            name (error-message-string err))
+            (transmute--delete-temp tmp-dir)
+            (funcall done))))))))
+
+;;;###autoload
+(defun transmute-picture-get-text-llm ()
+  "Extract text from images using a local vision LLM served by Ollama.
+Sends each image (auto-oriented, alpha flattened, long edge capped at
+`transmute-ocr-llm-vision-edge') to `transmute-ocr-llm-model' with the
+docpipe transcription prompt, and writes the cleaned transcript to a
+.txt sidecar next to the image, like `transmute-picture-get-text'.
+Images are processed one at a time: vision inference is heavy and
+Ollama queues requests internally, so parallel calls would only pile
+up.  Signals a user error up front when curl is missing, Ollama is
+not reachable, or the model has not been pulled.  Runs asynchronously
+so Emacs stays responsive during OCR."
+  (interactive)
+  (when-let* ((targets (transmute-get-filtered-targets 'image)))
+    (transmute--ocr-llm-check)
+    (transmute-do-batch-async targets
+      (transmute--ocr-llm-file file done))))
 
 ;;;###autoload
 (defun transmute-picture-autocolour ()
@@ -3223,6 +3512,7 @@ Renames file to YYYYMMDD120000--IMG-YYYYMMDD-WA... pattern and sets EXIF dates."
                      ("Picture Upscale (GAN)" . transmute-picture-upscale)
                      ("Picture Upscale (Upscayl)" . transmute-picture-upscale-upscayl)
                      ("Picture Get Text (OCR)" . transmute-picture-get-text)
+                     ("Picture Get Text LLM (OCR)" . transmute-picture-get-text-llm)
                      ("Picture To PDF" . transmute-picture-to-pdf)
                      ("Picture Tag (Interactive)" . transmute-tag-interactive)
                      ("Picture Tag from List" . transmute-tag-from-list)
@@ -3290,7 +3580,8 @@ Renames file to YYYYMMDD120000--IMG-YYYYMMDD-WA... pattern and sets EXIF dates."
     ("S" "Split" transmute-picture-split)
     ("m" "Montage" transmute-picture-montage)
     ("p" "To PDF" transmute-picture-to-pdf)
-    ("t" "Get Text (OCR)" transmute-picture-get-text)]
+    ("t" "Get Text (OCR)" transmute-picture-get-text)
+    ("T" "Get Text (LLM OCR)" transmute-picture-get-text-llm)]
    ["Meta"
     ("d" "From PDF" transmute-picture-from-pdf)
     ("i" "Info" transmute-picture-info)
@@ -3330,6 +3621,7 @@ Renames file to YYYYMMDD120000--IMG-YYYYMMDD-WA... pattern and sets EXIF dates."
    ["Check"
     ("i" "Info" transmute-picture-info)
     ("t" "OCR preview" transmute-picture-get-text)
+    ("T" "OCR preview (LLM)" transmute-picture-get-text-llm)
     ("O" "Open archive" transmute-scan-open-archive)]
    ["Docpipe"
     ("s" "Run docpipe rescan" transmute-scan-run-docpipe)]])
